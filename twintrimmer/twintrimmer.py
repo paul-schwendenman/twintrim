@@ -5,10 +5,12 @@ tool for removing duplicate files
 import argparse
 import functools
 import hashlib
+import json
 import logging
 import os
 import re
 import sys
+import tempfile
 import textwrap
 from collections import defaultdict, namedtuple
 
@@ -60,12 +62,56 @@ class Clumper():
         return clumps
 
 
+class ChecksumCache:
+    """Keep only entries visited in this scan, keyed by absolute path."""
+
+    def __init__(self, path, algorithm):
+        self.path = os.path.abspath(path)
+        self.algorithm = algorithm
+        self.entries = {}
+        self.previous = {}
+        try:
+            with open(self.path, encoding='utf-8') as file:
+                data = json.load(file)
+        except FileNotFoundError:
+            return
+        if not isinstance(data, dict) or not isinstance(data.get('twintrim'), dict):
+            raise ValueError('Not a twintrim cache: ' + self.path)
+        if data.get('algorithm') == algorithm:
+            self.previous = data['twintrim']
+
+    def save(self):
+        # Keep the old cache intact if writing the replacement fails.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(self.path)) as tmp:
+            path = os.path.join(tmp, 'checksums')
+            with open(path, 'w', encoding='utf-8') as file:
+                json.dump({'algorithm': self.algorithm,
+                           'twintrim': self.entries}, file)
+            os.chmod(path, 0o600)
+            os.replace(path, self.path)
+
+    def checksum(self, path, compute):
+        path = os.path.abspath(path)
+        info = os.stat(path)
+        stamp = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                 info.st_ctime_ns]
+        entry = self.previous.get(path)
+        if (isinstance(entry, list) and entry[:-1] == stamp
+                and isinstance(entry[-1], str)):
+            digest = entry[-1]
+        else:
+            digest = compute(path)
+        self.entries[path] = stamp + [digest]
+        return digest
+
+
 class HashClumper(Clumper):
     '''
     Subclass of Clumper using hash algorithms
     '''
 
-    def __init__(self, hash_name):
+    def __init__(self, hash_name, cache=None):
+        self.cache = cache
         super(HashClumper, self).__init__()
         self.hash_func = hashlib.new(hash_name)
 
@@ -73,16 +119,20 @@ class HashClumper(Clumper):
         '''
         return a tuple containing the hex form of the checksum for the file
         '''
-        hash_func = self.hash_func.copy()
-
         try:
-            with open(filename.path, 'rb') as file:
-                for chunk in iter(
-                        lambda: file.read(128 * hash_func.block_size), b''):
-                    hash_func.update(chunk)
-            return (hash_func.hexdigest(), )
+            if self.cache is not None:
+                return (self.cache.checksum(filename.path, self.checksum), )
+            return (self.checksum(filename.path), )
         except OSError as err:
             raise ClumperError('Checksum generation error: %s', err)
+
+    def checksum(self, path):
+        hash_func = self.hash_func.copy()
+        with open(path, 'rb') as file:
+            for chunk in iter(
+                    lambda: file.read(128 * hash_func.block_size), b''):
+                hash_func.update(chunk)
+        return hash_func.hexdigest()
 
 
 class RegexClumper(Clumper):
@@ -387,16 +437,32 @@ def walk_path(path, **options):
         LOGGER.info('Default to shortest filename mode')
         picker = ShortestPicker()
 
-    checksum_clumper = HashClumper(options['hash_function'])
+    # Programmatic callers must request a destructive operation explicitly.
+    options.setdefault('no_action', not options.get('make_links', False))
+    options.setdefault('remove_links', False)
+    cache = None
+    if options.get('cache'):
+        cache = ChecksumCache(options['cache'], options['hash_function'])
+    checksum_clumper = HashClumper(options['hash_function'], cache)
     filepath_clumper = PathClumper(path, options['recursive'])
 
     clumps = filepath_clumper.dump_clumps()
+    if cache:
+        for group, files in clumps.items():
+            clumps[group] = [f for f in files
+                             if os.path.abspath(f.path) != cache.path]
 
     if not options['skip_regex']:
         regex_clumper = RegexClumper(options['regex_pattern'])
         clumps = regex_clumper.dump_clumps(clumps)
 
     clumps = checksum_clumper.dump_clumps(clumps)
+    if cache:
+        cache.save()
+        if not options['no_action']:
+            # A stale or edited cache must never authorize a deletion.
+            matches = {k: v for k, v in clumps.items() if len(v) > 1}
+            clumps = HashClumper(options['hash_function']).dump_clumps(matches)
     remove_by_clump(clumps, picker, **options)
 
 
@@ -501,6 +567,8 @@ def main(args_param=None):
                         action='store_true',
                         help='keep file with oldest modification date')
 
+    parser.add_argument('--cache', metavar='FILE', default=argparse.SUPPRESS,
+                        help='store and reuse checksums for unchanged files')
     parser.add_argument('--hash-function',
                         type=str,
                         default='md5',
