@@ -59,9 +59,22 @@ optional arguments:
                         set hash function to use for checksums
   --make-link           create hard link rather than remove file
   --remove-links        remove hardlinks rather than skipping
+  --cache FILE          store and reuse checksums for unchanged files
   --version             show program's version number and exit
 
 
+
+Reusing checksums
+-----------------
+
+Run ``twintrim -n --cache ~/downloads-cache.json ~/downloads`` to save file
+metadata and checksums. Repeat the command with the same cache to skip
+reading unchanged files. Only the latest scan is retained. Use a separate
+cache per directory and keep it private since it contains absolute paths.
+Before removing or linking files, twintrim rechecks matching groups from
+disk independently of the cache. When calling ``walk_path`` directly, omit
+``no_action`` to preview unless you explicitly request hard links. The
+command line still requires ``-n`` for a preview.
 
 Examples
 ==========
